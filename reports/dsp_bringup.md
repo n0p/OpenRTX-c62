@@ -546,3 +546,19 @@ de 480 muestras.
 `tools/qemu_boot.py` daba por hecho que el registro de push (EP4 h4) se contesta; el CP del
 vendor lo deja en silencio desde `a0cda41` y el test llevaba rojo desde entonces. Ahora
 comprueba el silencio.
+
+## 17. El reloj de tramas corría lento (arreglado después)
+
+El ISR tomaba su marca de tiempo al entrar y armaba el siguiente `CCOMPARE0` como
+«esa marca + un periodo», así que **cada tick arrancaba desde donde llegaba**: el
+periodo real era `3 000 000 + latencia de entrada` y esa latencia **se acumulaba**
+mientras la radio estuviera encendida. Medido en el CP emulado: **3 022 141 y 3 025 305
+ciclos** para un periodo de 3 000 000, o sea 0,74 % y 0,84 % lento — unos **30 segundos
+perdidos por hora**, suficiente para que el anillo resbale contra el reloj del códec.
+
+Ahora la deadline es **absoluta** (`primera + n · periodo`) y un compare ya vencido
+salta de inmediato, que es la recuperación que se quiere tras una sección crítica larga.
+Después: media 3 019 907 sobre 1 215 ticks, **mínimo 3 004 834 (+0,16 %, la latencia
+residual de entrada)**; los valores de +7,2 % son ticks a caballo de una ventana del
+emulador, no deriva. `read 100` sigue dando 100/100 con `drops=0`, y `make test` y
+`make qemu_boot` siguen en verde (commit `029c385`).
