@@ -562,3 +562,151 @@ Después: media 3 019 907 sobre 1 215 ticks, **mínimo 3 004 834 (+0,16 %, la la
 residual de entrada)**; los valores de +7,2 % son ticks a caballo de una ventana del
 emulador, no deriva. `read 100` sigue dando 100/100 con `drops=0`, y `make test` y
 `make qemu_boot` siguen en verde (commit `029c385`).
+
+## 18. El muxing del códec: no hay pads, y lo que sí faltaba (2026-11-28, noche)
+
+Pregunta de la fase (c) (§15): «pin muxing del códec, vacío a propósito». La respuesta,
+recuperada de la imagen buena y no inventada: **el CSK6011B no multiplexa el audio**. Todo
+el puerto del códec sale por patas analógicas dedicadas del encapsulado, así que no existe
+registro de IOMUX que escribir y el hueco de `src/audio_hw.c` no era de pads. Lo que faltaba
+en nuestra imagen era otra cosa, y estaba en el mismo sitio: **`ADC_PDM_Control()` y
+`DAC_Control()` no se llamaban**, y son los únicos que escriben los registros del códec.
+`ADC_PDM_Initialize()` sólo reserva canales APC; `DAC_Initialize()` lo mismo. Sin `Control`,
+el códec nunca sale de reset.
+
+Cambio en `work/dsp-openfw` (rama `bringup`, commit `336f26c`): la tabla de pads pasa a ser
+la tabla de pines documentada con su procedencia, y `codec_front_end()` llama a los dos
+`Control` con los pares de 48 kHz de las tablas del propio driver. `make SRV_HW_AUDIO=1 dsp`
+compila y enlaza el camino real (188 840 B frente a 143 696 B sin el flag); `make dsp` y
+`make test` siguen en verde.
+
+### 18.1 Tabla de pines (señal → pata → lado del códec → de dónde sale)
+
+| Señal | Pata CSK6011B | Lado del códec | Registro que lo enciende | Evidencia |
+|---|---|---|---|---|
+| Micrófono (MIC_P) | 38 `MIC0_P` | ADC01 canal **L** (MIC0) | `R12` RPGA_EN (0x2C/0x30), `R2` MB0 | `mcu_connections.md:41`; singular L/R en `audio_c62.c:43-44` |
+| Retorno del micrófono | 39 `MIC0_N` | — (a GND) | — | `mcu_connections.md:42` |
+| Alimentación del micrófono | 35 `MICBIAS0` | `R2`.MB0_SET = 2,0 V | `AON_CODEC` R2 bits [2:1] | `mcu_connections.md:38`, imagen 0x600477d3 |
+| Discriminador / RX (BK4819 `EARO`, pata 8) | 40 `MIC1_P` | ADC01 canal **R** (MIC1) | `R12` LPGA_EN, `R2` MB1 | `mcu_connections.md:43` |
+| Retorno de RX | 41 `MIC1_N` | — (a GND) | — | `mcu_connections.md:44` |
+| Salida de audio → altavoz | 37 `LIN_L_P` | DAC **L** | `R15`, `R16` | `mcu_connections.md:40` (→ ET3157 pin 3 → LM4898) |
+| Salida de audio → radio (BK4819 `MICN`, pata 13) | 36 `LIN_R_P` | DAC **R** | `R15`, `R16` | `mcu_connections.md:39` |
+| Referencia / bias | 33 `VREF`, 34 `VMID`, 32 `AVDD_AUD` | `R2`.IREFEN, `R2`.VMIDEN; LDO25 | `AON_CODEC` R2, `AON_ANALOG` 0x038 | `mcu_connections.md:36,37,35`; imagen 0x600477ae |
+
+No hay columna «función de mux» porque no existe: las tres pruebas de §18.2. Y no hay MCLK
+de códec que muxar: el reloj es interno (`R5`.AUD_ADC_MCLK_SEL, `R15`.AUD_DAC_MCLK_SEL).
+
+### 18.2 Por qué no hay mux: tres pruebas independientes
+
+1. **La tabla de funciones de pad del SDK.** `csk/dts/arm/csk/csk6-pinctrl.h` (644 líneas)
+   enumera todo lo que un pad puede ser. Lo único de audio es I2S (función 14/15) y DMIC
+   (función 17: `DMIC01_CLK_GPIOA_00` = `CSK6_PINMUX(a,0,17)`). No existe función de ADC ni
+   de DAC analógicos.
+2. **La imagen buena no toca el IOMUX para audio.** En 466 KB hay exactamente tres
+   escrituras a `CMN_IOMUX` (0x46200000), y las tres son UART:
+   - `0x60046399` `l32r a3, 60012db0 (0x4620000c)` → GPIOA_03, FSEL=2 o 3 (UART0_TXD /
+     UART1_RTS_N), seguida de `0x4600003c |= 1<<19` (reloj del UART);
+   - `0x600463d4` `l32r a3, 60012dbc (0x46200048)` → GPIOA_18, FSEL=3 (UART2_TXD), con
+     `0x46000040 |= 1<<19` y divisor 0x451<<20;
+   - `0x600136f9` `l32r a3, 60011330 (0x462000a0)` → GPIOB_08, FSEL=3 (UART2_TXD), justo
+     antes de un `printf` cuyo formato es `app_boot_task` (puntero 0x60001113).
+   `AON_IOMUX` (0x46F00000) **no aparece ni una vez** en la imagen (los 4 bytes
+   `00 00 f0 46` dan 0 coincidencias; tampoco existe el literal 0x46200000, el único
+   `…62 00 00 46` está en 0x9faf, desalineado, dentro de datos).
+3. **El netlist de la placa.** `C62_Teardown/mcu_connections.md` da cada pata del códec
+   atada a un net fijo (tabla de §18.1): micrófono, EARO del BK4819, dos salidas de DAC al
+   conmutador ET3157 y al BK4819, más VREF/VMID/MICBIAS. Ningún conmutador digital en medio.
+
+De paso queda documentado lo que sí es un pad en el camino de audio, y que **no es del CP**:
+`GPIOA_07` = `CE/SP_EN` del LM4898 (`mcu_connections.md:61`) y `GPIOB_00` = `DT_EN` del
+ET3157 (`:25`). La imagen de fábrica del CP no los toca —no hay ni un solo acceso a
+`GPIO0_BASE`/`GPIO1_BASE` (0x45900000/0x45A00000, cero apariciones)—: los gobierna el AP.
+
+### 18.3 La secuencia de arranque de audio, con valores
+
+Identificada en la imagen por sus literales: `ADC_PDM_Control` ocupa 0x6004774e-0x6004783b
+(usa `0x46810038` en 0x600477ae, `0x46E20008` en 0x600477dc, `0xC62AD5` en 0x60047829) y el
+lado DAC 0x6004be9x-0x6004bf7x (`0x46E20008` en 0x6004bef0, `R15 |= 0x1C0` en 0x6004bf6e).
+
+| # | Paso | Valor | Dónde |
+|---|---|---|---|
+| 1 | `adc_clk_select/dac_clk_select(XTAL)` + enables | 24 MHz del XTAL | `audio_hw.c`; imagen: `R5`.MCLK_SEL=0 |
+| 2 | `ADC_PDM_Initialize(NULL, cb, 0, STEREO, 16 bits)` → `apc_initialize` + `apc_dual_channel_acquire` | dev_idx 0 = ADC01 | HAL, `adc_pdm_venus.c:236` |
+| 3 | `apc_dual_channel_setup(24BITS_HIGH, ch_bmp, ch_mix=0, 16b)` | — | `adc_pdm_venus.c:1173` |
+| 4 | `ENABLE_LDO25()`: `AON_ANALOG` 0x46810038 \|= `0x98` | bits 3/4/7: LDO25 2,5 V + enable + VSEL 2,50 | imagen 0x600477ae-0x600477c4 |
+| 5 | `CONFIG_CODEC_ANALOG()`: `AON_CODEC` R2 0x46E20008 | **0x524** = IREFEN\|VMIDEN\|MB0 2,0 V\|MB1 2,0 V (compuesto del bitmap: 0x500 \| L<<2 \| R<<5) | imagen 0x600477c6-0x600477df |
+| 6 | `R9`/`R11`/`R12` rama AMIC | `R12` = 0x208C5 (VREF 40 µA, VCM 30 µA, IDAC bias, VREF_EN); `R11` += RCCTRL_12MHZ (48k ⇒ rc_ctrl=1) | HAL `adc_pdm_venus.c:1210-1260` |
+| 7 | `R5` = SR 48k (0x8) \| OSR 250 (0x1) \| PGA_TOEN L/R \| CAP_CALI_GO + `ADC_RESETN_P` | bit2 LPGA_TOEN, bit3 RPGA_TOEN, bit13 CAP_CALI | imagen 0x600477e7-0x60047814 |
+| 8 | `R6` = (viejo & 0xFC00C000) \| **0xC62AD5** | VOL L/R = 0x55 (0 dB), PGA L/R = 6 (0 dB), HPF como estaba | imagen 0x60047829-0x60047834 |
+| 9 | `ADC_PDM_Receive_LLP` + `ADC_PDM_Enable` | 2 buffers de 480 frames estéreo | `audio_hw.c` |
+| 10 | `DAC_Initialize` → `apc_dual_channel_acquire(APC_INTF_DAC)` | dev_idx 0 | HAL, `dac_venus.c:187` |
+| 11 | `CONFIG_CODEC_ANALOG()` del lado DAC | `R2` = (R2 & 0x36) \| 0x500: **conserva** los dos campos de MICBIAS, fuerza IREFEN\|VMIDEN | imagen 0x6004bef0-0x6004bf00 |
+| 12 | `R16` (0x40) ganancias | (viejo & 0xFFFF0000) \| 0xE1E1 | imagen 0x6004bec1-0x6004becf |
+| 13 | `R15` (0x3C) \|= 0x1C0 | bit6 DAC_RSTN (release), bit7/8 zero-cross TO L/R | imagen 0x6004bf6e |
+| 14 | `DAC_Send_LLP` + `DAC_Enable` | 2 buffers de 480 frames | `audio_hw.c` |
+
+La diferencia con nuestro árbol es de versión, no de intención: el `CONFIG_CODEC_ANALOG()`
+del HAL extraído escribe la constante **0x564** (MICBIAS 2,0 V en los dos canales, IREF
+2,0 µA), y esa palabra **no existe en la imagen**; la imagen compone R2 del bitmap de
+canales (`info->flags` bits 8 y 9, que es `ch_bmp`), o sea 0x524 con estéreo, y activa cada
+MICBIAS sólo si su canal se ha pedido. El resto de la constante es idéntica salvo
+`DAC_IREFSEL` (1,5 µA frente a 2,0 µA).
+
+### 18.4 El reparto ADC01/ADC23
+
+- `ADC01` = `AON_CODEC` 0x46E20000 (dev_idx 0, `APC_DCH_ADC01`); `ADC23` = `CP_CODEC`
+  0x49100000 (dev_idx 1). Fuente: `adc_pdm_venus.c:44-66` (`CSK_ADC01`/`CSK_ADC23`). En la
+  imagen, los dos punteros están en los datos del driver: fichero 0x69028 = 0x46E20000 y
+  fichero 0x69034 = 0x49100000.
+- **Micrófono y discriminador no son dos bloques: son los dos canales del mismo bloque.**
+  El registro de canales del códec no tiene selector de entrada (en `codec_reg_venus.h` no
+  hay ningún campo de mux; sólo `ADC_SINGLE_CH_MODE` para mono), y la tabla de combinaciones
+  del datasheet (§4.26) presenta ADC01 / ADC23 / ADC01+ADC23 como alternativas sobre las
+  **mismas** entradas analógicas.
+- Reparto: **micro = canal izquierdo (pata 38, MIC0_P)**, **discriminador = canal derecho
+  (pata 40, MIC1_P / BK4819 EARO)**. Lo dice el AP en `audio_c62.c:43-44`
+  (`C62_AUDIO_CHANNEL_MIC = CHANNEL_IN_LEFT`, `C62_AUDIO_CHANNEL_RX = CHANNEL_IN_RIGHT`) y
+  cuadra con los nombres del AF: las ganancias `ADC_PDM_GAIN_A_LEFT/RIGHT` son «ADC01
+  GAIN A[0]/[1]» y las `…_AUX_LEFT/RIGHT` son «ADC23 GAIN A[0]/[1]» (`str48k.txt` 0x3fe6,
+  0x4073, 0x41b9, 0x4229). O sea: ADC01 es la captura principal (mic + RX) y ADC23 el par
+  «AUX» que el AP usa para el segundo flujo.
+- DAC: **izquierda → `LIN_L_P` (37) → ET3157 → LM4898 (altavoz)**; **derecha → `LIN_R_P`
+  (36) → BK4819 `MICN` (pata 13), la entrada de audio de TX de la radio**.
+
+### 18.5 Qué es seguro, qué es deducido y qué sigue siendo desconocido
+
+**Seguro (fuente o instrucción con dirección):**
+- El códec no tiene mux de pads (§18.2, tres pruebas independientes).
+- Las patas y su net (§18.1, netlist + datasheet tabla 3.1, coincidentes pata a pata).
+- `ADC_PDM_Initialize`/`DAC_Initialize` no escriben ni un registro del códec; todo está en
+  `Control` (leído en `adc_pdm_venus.c:236-296` y `dac_venus.c:187-256`).
+- Los valores de §18.3 filas 4, 5, 7, 8, 11, 12, 13 están en instrucciones de la imagen con
+  su inmediato y su dirección.
+- Que la imagen de fábrica del CP no toca GPIO ni AON_IOMUX (0 apariciones de sus bases).
+
+**Deducido (una hipótesis, con su cadena):**
+- Que `ch_bmp` bit0 = canal L = MIC0 y bit1 = R = MIC1. Se apoya en el nombre de los pares
+  (MIC0/MIC1), en `audio_c62.c:43-44` y en que el AF llame «A[0]/A[1]» a L/R; no hay
+  instrucción ni tabla que lo ate. Se confirma en la radio en un minuto: tapar el
+  micrófono y ver qué canal cae.
+- Que ADC23 convierte la misma pareja analógica (la tabla 4.26 lo sugiere con fuerza, pero
+  no he encontrado un diagrama de bloques en el datasheet que lo dibuje).
+- La identificación de `ADC_PDM_Control` como el código de 0x6004774e es por literales
+  (`0x46810038`, `0x46E20008`, `0xC62AD5`) y estructura, no por símbolo: el binario no tiene
+  tabla de símbolos.
+- Los campos de `R5` de la fila 7 (SR 48k = 0x8, OSR 250 = 0x1): los bits vienen del
+  volcado, pero la *posición* de SR/OSR la tomo de la cabecera del driver, no de la imagen.
+
+**Desconocido (y no se puede resolver sin la radio):**
+- Si el modo diferencial/single-ended del PGA importa en este diseño. Las dos entradas van
+  single-ended (`MIC0_N`/`MIC1_N` a GND). El HAL extraído no pone `AUD_RPGA_EN_SINGLE` ni
+  `AUD_LPGA_EN_SINGLE` (R12 = 0x208C5, `adc_pdm_venus.c:1213`), así que el PGA va en
+  diferencial con la pata negativa a masa: funciona con 6 dB menos de margen. En la imagen
+  **no he podido aislar la escritura de R12** (la constante 0x208C5 no aparece como literal;
+  se compone con desplazamientos), así que no está confirmado que haga lo mismo. No se ha
+  cambiado nada: la orden es copiar a la que suena.
+- El `DAC_IREFSEL` (1,5 µA imagen vs 2,0 µA HAL): dentro del ruido, pero es una diferencia
+  real entre las dos versiones del driver.
+- Si el AP deja el conmutador ET3157 y el `SP_EN` del LM4898 en el estado correcto cuando
+  corre nuestro CP; la imagen de fábrica del CP no los toca, así que dependemos de él.
+- Todo lo que ya estaba en §15: `register_ISR`/`enable_IRQ` sin XOS y el coste con caché.
