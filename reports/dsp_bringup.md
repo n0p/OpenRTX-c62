@@ -449,3 +449,100 @@ muestras por tick**. La deriva contra reloj es una medida de silicio.
   la tabla de vectores propia.
 - **Coste real con caché**: el 31,1 % es del ISS; 16 KB de D-cache frente a un working set
   de 150 KB puede moverlo.
+
+## 16. El cuelgue del escenario libre: una trama, un buzón
+
+`python3 tools/ap_client/run.py free 5` se quedaba en `AudioRecord_start` con el watchdog
+diciendo «CP loop stalled, traps=0». No era un bucle: **el CP estaba parado sin nada que
+hacer** y el cliente esperando una respuesta que ya se había enviado y destruido.
+
+### 16.1 La evidencia, del gdbstub
+
+Con `-S -gdb` el núcleo se puede interrogar cuando el watchdog salta. El paquete `p` del
+stub de Xtensa no numera los registros como el core (`p0` devuelve `a0`, no `pc`), así que
+se lee con `qRcmd,info registers`, que es la vista del propio QEMU:
+
+```
+[ap] watchdog: CP loop stalled at 32112986, traps=0 cause=0 pc=600020a8 a0=6000114b
+     a1=600f7c00 tick=238 pending=0 blk=4 drop=8 idle=226 in=4
+```
+
+`600020a8` es `srv_poll` (entrada), `6000114b` es `dsp_main+0x4b`, la instrucción siguiente
+al `call0 srv_poll`, y `a1` está en el tope del marco de `dsp_main`: el CP no estaba
+girando en ninguna parte, estaba **parado**. Lo que no avanzaba no era el CP sino el
+cliente, que llevaba 5 s bloqueado en `LsfProperty_set` (lo dice un `thread apply all bt`
+del arnés: hilo 1 en `host_sem_take` dentro de `LsfProperty_set`, hilo del pump en
+`host_task_delay_ms(5)` porque `ap_shoe_pump()` está en 0 durante el RPC).
+
+### 16.2 Por qué: el buzón tiene una sola trama
+
+`CP_MAILBOX_W0..W3` es un registro, no una cola. `mbx_send()` escribía siempre: una trama
+nueva **sustituía** a la anterior si el AP no la había leído. En el escenario libre
+(`audio_stepped=0`) el productor mete un bloque cada 10 ms y el RPC de `AudioRecord_start`
+manda su respuesta en la misma ventana de vCPU: la respuesta quedó latchada y el siguiente
+bloque la pisó. El AP leyó el push (que sí llegó), se lo entregó al cliente como
+`dataFramesIncrement`, y la respuesta de la propiedad desapareció. El cliente se quedó en
+`lsf_set()` para siempre; sin pump, nadie volvió a arrancar el vCPU y el `loop_count` se
+congeló.
+
+La captura por ventanas no lo enseñaba porque el gate `audio_stepped` deja **un** bloque por
+ventana y el AP vacía el latch al final de cada una: push y respuesta nunca coincidían.
+
+### 16.3 El arreglo
+
+En el CP (`src/main_dsp.c`), como el driver del vendor (mbox.c, `MBX_CP_WORK`): si el latch
+está puesto no se escribe encima. Lo que no puede esperar (una respuesta) va a una cola de
+8 tramas que el bucle principal vacía en cuanto el buzón queda libre; lo que es un aviso
+(`dataFramesIncrement`) se tira si el AP no ha leído el anterior; y una respuesta que
+encuentra un aviso rancio lo sustituye en vez de esperar detrás. `g_dbg.mbx_busy` cuenta
+las tres cosas. En silicio «leído» es el latch de `CP_MAILBOX_IRQ` (W1C por el AP); en el
+emulador, que no modela el latch, son los bits de datos de `CP_MAILBOX_CTRL`.
+
+En el arnés (`tools/ap_client/ap_shoe.c`), dos defectos de la misma familia:
+
+- `MBX_Send()` vacía el latch antes de escribir (en silicio el ISR del AP ya lo ha hecho),
+  pero **sin** refrescar los 64 KB del banco compartido: esa copia pisaba escrituras del
+  propio AP sin volcar (el `head_index` del consumidor) y disparaba el `IC_ASSERT` de
+  `ICStream_Consumer_isEmpty`.
+- Las ventanas del RPC ponen `audio_step=0`: mientras el AP está en un RPC no está leyendo,
+  y un token que dejó el pump convertía esa ventana en una ventana de captura, metiendo un
+  push delante de la respuesta.
+
+### 16.4 Medido (2026-11-28, tras el arreglo)
+
+| Qué | Medida |
+|---|---|
+| `run.py read 100` | **100/100 tramas**, 0 muestras distintas contra el bench, `drops=0`, `busy=0`, `traps=0` |
+| `run.py free 10` (×2) | 964 ticks en la ventana, **964 drops**, `pending=0`, `idle=0`, `traps=0` |
+| Un bloque por tick | `tick == blocks + drops + held + idle + pending` en todas las muestras |
+| `make test` | PASSED, `bad_frames=0` |
+| `make qemu_boot` | PASSED |
+
+**Deriva (criterio 2).** En QEMU el reloj de pared no sirve: el vCPU solo corre cuando el
+arnés le da una ventana de 120 ms. Lo que sí es medible es el **periodo del tick en
+ciclos**, tomado en la entrada del ISR (`CCOUNT` cuando salta `CCOMPARE0`), que es el reloj
+de audio de verdad:
+
+```
+tick period: mean=3 022 141 / 3 025 305 cycles (10.074 / 10.084 ms) over 1202 ticks
+             min=3 004 656  max=3 202 726
+tick jitter: -0.155 % .. +6.758 %
+```
+
+La media sale +0.74 % / +0.84 % por encima de 3 000 000 y el máximo +6.8 %: son los ticks
+que caen **a caballo del final de una ventana** (el vCPU está parado mientras el arnés lee
+8 palabras del bloque de debug, y el timer salta tarde). El mínimo, +0.1 %, es el tick sin
+perturbar; el jitter real del temporizador es ese. El periodo **bloque a bloque** no es
+medible con honestidad aquí: incluye la latencia de planificación del bucle principal y da
++2.0 % de media; por eso el test lo imprime como informativo y juzga el del tick.
+
+Lo que sigue siendo una medida de silicio: la deriva contra reloj de pared (PPM del
+oscilador) y el jitter con el AP leyendo de verdad. Aquí solo se puede afirmar que el
+temporizador dispara cada 3 000 000 de ciclos y que cada tick produce exactamente un bloque
+de 480 muestras.
+
+### 16.5 De paso
+
+`tools/qemu_boot.py` daba por hecho que el registro de push (EP4 h4) se contesta; el CP del
+vendor lo deja en silencio desde `a0cda41` y el test llevaba rojo desde entonces. Ahora
+comprueba el silencio.
