@@ -230,6 +230,12 @@ El pull-up R77 deja el conmutador **en DTMF en reposo**: el firmware tiene que
    `RXA_IN` = `LIN_L_P` (códec), alto = B1 = `DTMF`. El pull-up de 10K de la
    placa deja el conmutador en DTMF, no en el códec.
 
+   Los puntos 1 y 2 (más el comentario de `hwconfig.h`) están aplicados en la
+   rama **`audio/switch-polarity`**, commit `1c98f957`, sacada de `b076ae21` en
+   un worktree aparte. No se ha compilado: el cambio es un token
+   (`GPIO_OUTPUT_ACTIVE` → `GPIO_OUTPUT_INACTIVE`) en una llamada que ya se usa
+   así en el mismo fichero.
+
 3. **`speaker_enable` (PA1)**: no se toca. Ya es `GPIO_ACTIVE_HIGH` y se deja
    inactivo en `audio_init()`, que es lo que hace la fábrica (nivel 0 hasta que
    hay ruta abierta). La nota del commit sobre "el nivel que enciende es el
